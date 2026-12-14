@@ -60,7 +60,13 @@ def avec_ponctuation(phrase: str) -> str:
     return re.sub(r"\s*([,.;:?!])", lambda m: f", {noms[m.group(1)]},", phrase)
 
 
+# Mot écrit : ce que la voix doit lire (n'affecte pas la correction)
+PRONONCIATION = {"Foid": "foïde"}
+
+
 async def synthese(texte: str, chemin: str):
+    for mot, son in PRONONCIATION.items():
+        texte = re.sub(rf"\b{re.escape(mot)}\b", son, texte, flags=re.IGNORECASE)
     await edge_tts.Communicate(texte, VOIX, rate=VITESSE).save(chemin)
 
 
