@@ -13,13 +13,18 @@ load_dotenv()
 
 VOIX = "fr-FR-VivienneMultilingualNeural"   # voix masculine : "fr-FR-RemyMultilingualNeural"
 VITESSE = "-20%"              # plus négatif = plus lent
-PAUSE_RELECTURE = 2           # secondes entre les deux lectures
-SECONDES_PAR_MOT = 1.5        # temps pour écrire, avant la phrase suivante
+PAUSE_RELECTURE = 1           # secondes entre les deux lectures
+SECONDES_PAR_MOT = 1.0        # temps pour écrire, avant la phrase suivante
 
 # Textes dans dictees.txt : une phrase par ligne, une ligne vide entre deux dictées
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dictees.txt"),
           encoding="utf-8") as f:
     DICTEES = [bloc.strip().splitlines() for bloc in f.read().split("\n\n") if bloc.strip()]
+
+
+# Mots dont l'orthographe exacte est annoncée avant la dictée
+MOTS_SPECIAUX = ["Chad", "Besta", "Dreymora", "Seily", "Carbone", "Fadi",
+                 "Lonq", "Foid", "canthal tilt", "Theynir", "Biotyc"]
 
 
 # ---------- Correction ----------
@@ -277,7 +282,6 @@ async def dictee_vocale(interaction: discord.Interaction, membres: list):
                 await salon.send("⌛ Pas assez de joueurs, dictée annulée.")
                 return
             mentions = " ".join(m.mention for m in membres)
-        await salon.send("📝 Préparez-vous, la dictée commence dans 10 secondes.")
 
         phrases = random.choice(DICTEES)
         with tempfile.TemporaryDirectory() as dossier:
@@ -289,6 +293,12 @@ async def dictee_vocale(interaction: discord.Interaction, membres: list):
                 await asyncio.gather(synthese(phrase, lecture1),
                                      synthese(avec_ponctuation(phrase), lecture2))
                 fichiers.append((phrase, lecture1, lecture2))
+            texte = " ".join(phrases)
+            presents = [m for m in MOTS_SPECIAUX if re.search(rf"\b{m}\b", texte)]
+            annonce = "📝 Préparez-vous, la dictée commence dans 10 secondes."
+            if presents:
+                annonce += "\n✏️ Orthographe à respecter : " + ", ".join(f"**{m}**" for m in presents)
+            await salon.send(annonce)
             await asyncio.sleep(10)
 
             # 4. Chaque phrase est lue deux fois
