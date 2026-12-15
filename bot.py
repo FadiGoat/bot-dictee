@@ -5,14 +5,16 @@ import re
 import tempfile
 
 import discord
-import edge_tts
 from discord import app_commands
 from dotenv import load_dotenv
+from openai import AsyncOpenAI
 
 load_dotenv()
+tts = AsyncOpenAI()   # lit OPENAI_API_KEY
 
-VOIX = "fr-FR-VivienneMultilingualNeural"   # voix masculine : "fr-FR-RemyMultilingualNeural"
-VITESSE = "-20%"              # plus négatif = plus lent
+# Même TTS que macron-direct : OpenAI tts-1
+VOIX = os.environ.get("OPENAI_TTS_VOICE", "fable")   # alloy, echo, fable, onyx, nova, shimmer
+VITESSE = 0.7                 # 1 = normal, plus petit = plus lent (0.25 à 4)
 PAUSE_RELECTURE = 1           # secondes entre les deux lectures
 SECONDES_PAR_MOT = 1.0        # temps pour écrire, avant la phrase suivante
 
@@ -72,7 +74,9 @@ PRONONCIATION = {"Foid": "foïde"}
 async def synthese(texte: str, chemin: str):
     for mot, son in PRONONCIATION.items():
         texte = re.sub(rf"\b{re.escape(mot)}\b", son, texte, flags=re.IGNORECASE)
-    await edge_tts.Communicate(texte, VOIX, rate=VITESSE).save(chemin)
+    async with tts.audio.speech.with_streaming_response.create(
+            model="tts-1", voice=VOIX, input=texte, speed=VITESSE) as reponse:
+        await reponse.stream_to_file(chemin)
 
 
 async def jouer(vc: discord.VoiceClient, chemin: str):
@@ -198,19 +202,23 @@ async def duel(interaction: discord.Interaction, adversaire: discord.Member):
 
 
 @dictee.command(name="groupe", description="Lance une dictée à plusieurs")
-async def groupe(interaction: discord.Interaction, joueur1: discord.Member,
+@app_commands.describe(solo="True pour jouer seul (test)")
+async def groupe(interaction: discord.Interaction, joueur1: discord.Member = None,
                  joueur2: discord.Member = None, joueur3: discord.Member = None,
                  joueur4: discord.Member = None, joueur5: discord.Member = None,
                  joueur6: discord.Member = None, joueur7: discord.Member = None,
-                 joueur8: discord.Member = None, joueur9: discord.Member = None):
+                 joueur8: discord.Member = None, joueur9: discord.Member = None,
+                 solo: bool = False):
     choisis = [interaction.user, joueur1, joueur2, joueur3, joueur4,
                joueur5, joueur6, joueur7, joueur8, joueur9]
     # Enlève les vides, les bots et les doublons
     membres = list({m.id: m for m in choisis if m and not m.bot}.values())
-    if len(membres) < 2:
-        await interaction.response.send_message("Il faut au moins un autre joueur.", ephemeral=True)
+    minimum = 1 if solo else 2
+    if len(membres) < minimum:
+        await interaction.response.send_message(
+            "Il faut au moins un autre joueur (ou solo:True pour tester).", ephemeral=True)
         return
-    await lancer(interaction, partie_groupe(interaction, membres), {m.id for m in membres})
+    await lancer(interaction, partie_groupe(interaction, membres, minimum), {m.id for m in membres})
 
 
 @dictee.command(name="stop", description="Annule la dictée en cours")
@@ -228,10 +236,10 @@ async def stop(interaction: discord.Interaction):
     tache.cancel()
 
 
-async def partie_groupe(interaction: discord.Interaction, membres: list):
+async def partie_groupe(interaction: discord.Interaction, membres: list, minimum: int):
     mentions = " ".join(m.mention for m in membres)
     await interaction.response.send_message(f"👥 Dictée de groupe : {mentions}")
-    await dictee_vocale(interaction, membres)
+    await dictee_vocale(interaction, membres, minimum)
 
 
 async def partie_duel(interaction: discord.Interaction, adversaire: discord.Member):
@@ -253,7 +261,7 @@ async def partie_duel(interaction: discord.Interaction, adversaire: discord.Memb
     await dictee_vocale(interaction, [auteur, adversaire])
 
 
-async def dictee_vocale(interaction: discord.Interaction, membres: list):
+async def dictee_vocale(interaction: discord.Interaction, membres: list, minimum: int = 2):
     guild, salon = interaction.guild, interaction.channel
     mentions = " ".join(m.mention for m in membres)
 
@@ -278,7 +286,7 @@ async def dictee_vocale(interaction: discord.Interaction, membres: list):
         else:
             joueurs &= set(vocal.voice_states)
             membres = [m for m in membres if m.id in joueurs]
-            if len(membres) < 2:
+            if len(membres) < minimum:
                 await salon.send("⌛ Pas assez de joueurs, dictée annulée.")
                 return
             mentions = " ".join(m.mention for m in membres)
