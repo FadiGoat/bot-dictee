@@ -17,16 +17,28 @@ VOIX = os.environ.get("OPENAI_TTS_VOICE", "fable")   # alloy, echo, fable, onyx,
 VITESSE = 0.7                 # 1 = normal, plus petit = plus lent (0.25 à 4)
 PAUSE_RELECTURE = 1           # secondes entre les deux lectures
 SECONDES_PAR_MOT = 1.0        # temps pour écrire, avant la phrase suivante
+VITESSE_DERNIERE = 0.5        # vitesse de la toute dernière lecture, encore plus lente
+# (nombre de mots maximum, nombre de lectures) : plus la phrase est longue, plus elle est répétée
+LECTURES = [(8, 1), (998, 2), (999, 3)]
 
-# Textes dans dictees.txt : une phrase par ligne, une ligne vide entre deux dictées
-with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dictees.txt"),
-          encoding="utf-8") as f:
-    DICTEES = [bloc.strip().splitlines() for bloc in f.read().split("\n\n") if bloc.strip()]
+# Textes dans le dossier dictees/ : un fichier par niveau, une phrase par ligne,
+# une ligne vide entre deux dictées
+NIVEAUX = {"facile": "Facile", "moyen": "Moyen", "difficile": "Difficile",
+           "tres_difficile": "Très difficile", "impossible": "Impossible"}
+DOSSIER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dictees")
+DICTEES = {}
+for cle in NIVEAUX:
+    with open(os.path.join(DOSSIER, f"{cle}.txt"), encoding="utf-8") as f:
+        # Une ligne "vide" qui contient un espace compte aussi comme séparateur
+        DICTEES[cle] = [[l.strip() for l in bloc.strip().splitlines()]
+                        for bloc in re.split(r"\n\s*\n", f.read()) if bloc.strip()]
+CHOIX_NIVEAUX = [app_commands.Choice(name=nom, value=cle) for cle, nom in NIVEAUX.items()]
 
 
 # Mots dont l'orthographe exacte est annoncée avant la dictée
 MOTS_SPECIAUX = ["Chad", "Besta", "Dreymora", "Seily", "Carbone", "Fadi",
-                 "Lonq", "Foid", "canthal tilt", "Theynir", "Biotyc"]
+                 "Lonq", "Foid", "canthal tilt", "Theynir", "Biotyc",
+                 "Cloporte", "Pierre Luinthre", "Rue", "Nomirago"]
 
 
 # ---------- Correction ----------
@@ -71,12 +83,31 @@ def avec_ponctuation(phrase: str) -> str:
 PRONONCIATION = {"Foid": "foïde"}
 
 
-async def synthese(texte: str, chemin: str):
+async def synthese(texte: str, chemin: str, vitesse: float = VITESSE):
     for mot, son in PRONONCIATION.items():
         texte = re.sub(rf"\b{re.escape(mot)}\b", son, texte, flags=re.IGNORECASE)
     async with tts.audio.speech.with_streaming_response.create(
-            model="tts-1", voice=VOIX, input=texte, speed=VITESSE) as reponse:
+            model="tts-1", voice=VOIX, input=texte, speed=vitesse) as reponse:
         await reponse.stream_to_file(chemin)
+
+
+def nombre_lectures(phrase: str) -> int:
+    nb = len(mots(phrase))
+    return next(k for seuil, k in LECTURES if nb <= seuil)
+
+
+async def preparer(phrase: str, dossier: str, n: int) -> list[str]:
+    """Génère les lectures : la 1re naturelle, les suivantes avec la ponctuation,
+    la dernière plus lente."""
+    k = nombre_lectures(phrase)
+    if k == 1:   # une seule lecture : avec la ponctuation, à vitesse normale
+        versions = [(avec_ponctuation(phrase), VITESSE)]
+    else:
+        versions = ([(phrase, VITESSE)] + [(avec_ponctuation(phrase), VITESSE)] * (k - 2)
+                    + [(avec_ponctuation(phrase), VITESSE_DERNIERE)])
+    chemins = [os.path.join(dossier, f"{n}_{i}.mp3") for i in range(k)]
+    await asyncio.gather(*(synthese(t, c, v) for (t, v), c in zip(versions, chemins)))
+    return chemins
 
 
 async def jouer(vc: discord.VoiceClient, chemin: str):
@@ -186,24 +217,29 @@ async def lancer(interaction: discord.Interaction, partie, joueurs: set):
         await interaction.channel.send("🛑 Dictée annulée.")
     except Exception as e:
         print(f"Erreur pendant la dictée : {e!r}")
-        await interaction.channel.send("⚠️ La dictée a été interrompue (voir la console du bot).")
+        await interaction.channel.send(
+            f"⚠️ La dictée a été interrompue : **{type(e).__name__}** (détails dans la console du bot).")
     finally:
         bot.parties.pop(guild.id, None)
 
 
 @dictee.command(name="duel", description="Défie quelqu'un en dictée")
-@app_commands.describe(adversaire="La personne à défier")
-async def duel(interaction: discord.Interaction, adversaire: discord.Member):
+@app_commands.describe(adversaire="La personne à défier", niveau="Difficulté (Moyen par défaut)")
+@app_commands.choices(niveau=CHOIX_NIVEAUX)
+async def duel(interaction: discord.Interaction, adversaire: discord.Member,
+               niveau: app_commands.Choice[str] = None):
     if adversaire.bot or adversaire.id == interaction.user.id:
         await interaction.response.send_message("Choisis un autre joueur.", ephemeral=True)
         return
-    await lancer(interaction, partie_duel(interaction, adversaire),
+    await lancer(interaction, partie_duel(interaction, adversaire, niveau.value if niveau else "moyen"),
                  {interaction.user.id, adversaire.id})
 
 
 @dictee.command(name="groupe", description="Lance une dictée à plusieurs")
-@app_commands.describe(solo="True pour jouer seul (test)")
-async def groupe(interaction: discord.Interaction, joueur1: discord.Member = None,
+@app_commands.describe(solo="True pour jouer seul (test)", niveau="Difficulté (Moyen par défaut)")
+@app_commands.choices(niveau=CHOIX_NIVEAUX)
+async def groupe(interaction: discord.Interaction, niveau: app_commands.Choice[str] = None,
+                 joueur1: discord.Member = None,
                  joueur2: discord.Member = None, joueur3: discord.Member = None,
                  joueur4: discord.Member = None, joueur5: discord.Member = None,
                  joueur6: discord.Member = None, joueur7: discord.Member = None,
@@ -218,7 +254,8 @@ async def groupe(interaction: discord.Interaction, joueur1: discord.Member = Non
         await interaction.response.send_message(
             "Il faut au moins un autre joueur (ou solo:True pour tester).", ephemeral=True)
         return
-    await lancer(interaction, partie_groupe(interaction, membres, minimum), {m.id for m in membres})
+    await lancer(interaction, partie_groupe(interaction, membres, minimum, niveau.value if niveau else "moyen"),
+                 {m.id for m in membres})
 
 
 @dictee.command(name="stop", description="Annule la dictée en cours")
@@ -236,13 +273,13 @@ async def stop(interaction: discord.Interaction):
     tache.cancel()
 
 
-async def partie_groupe(interaction: discord.Interaction, membres: list, minimum: int):
+async def partie_groupe(interaction: discord.Interaction, membres: list, minimum: int, niveau: str):
     mentions = " ".join(m.mention for m in membres)
     await interaction.response.send_message(f"👥 Dictée de groupe : {mentions}")
-    await dictee_vocale(interaction, membres, minimum)
+    await dictee_vocale(interaction, membres, minimum, niveau)
 
 
-async def partie_duel(interaction: discord.Interaction, adversaire: discord.Member):
+async def partie_duel(interaction: discord.Interaction, adversaire: discord.Member, niveau: str):
     auteur = interaction.user
     invitation = Invitation(adversaire)
     await interaction.response.send_message(
@@ -258,10 +295,40 @@ async def partie_duel(interaction: discord.Interaction, adversaire: discord.Memb
         if invitation.reponse is None:
             await interaction.edit_original_response(content="⌛ Invitation expirée.", view=None)
         return
-    await dictee_vocale(interaction, [auteur, adversaire])
+    await dictee_vocale(interaction, [auteur, adversaire], 2, niveau)
 
 
-async def dictee_vocale(interaction: discord.Interaction, membres: list, minimum: int = 2):
+async def deplacer(guild: discord.Guild, membres: list, vocal: discord.VoiceChannel) -> dict:
+    """Déplace les joueurs déjà en vocal et retient leur salon d'origine (id -> salon).
+    Permission « Déplacer des membres » requise."""
+    deplaces = {}
+    for m in membres:
+        reel = guild.get_member(m.id)
+        if reel and reel.voice and reel.voice.channel:
+            origine = reel.voice.channel
+            try:
+                await reel.move_to(vocal)
+                deplaces[m.id] = origine
+            except discord.Forbidden:
+                print("Déplacement impossible : donne la permission « Déplacer des membres » au bot.")
+            except discord.HTTPException as e:
+                print(f"Déplacement raté pour {m} : {e!r}")
+    return deplaces
+
+
+async def ramener(guild: discord.Guild, origines: dict, vocal: discord.VoiceChannel):
+    """Renvoie chaque joueur encore dans le salon de dictée vers son salon d'origine."""
+    for id_membre, origine in origines.items():
+        reel = guild.get_member(id_membre)
+        if reel and reel.voice and reel.voice.channel == vocal:
+            try:
+                await reel.move_to(origine)
+            except discord.HTTPException as e:   # salon supprimé, plein ou inaccessible
+                print(f"Retour impossible pour {reel} : {e!r}")
+
+
+async def dictee_vocale(interaction: discord.Interaction, membres: list, minimum: int = 2,
+                        niveau: str = "moyen"):
     guild, salon = interaction.guild, interaction.channel
     mentions = " ".join(m.mention for m in membres)
 
@@ -272,11 +339,17 @@ async def dictee_vocale(interaction: discord.Interaction, membres: list, minimum
     vocal = await guild.create_voice_channel(
         f"dictée-de-{interaction.user.display_name}"[:100],
         category=salon.category, overwrites=droits)
-    vc, delai = None, 30
+    vc, delai, origines = None, 30, {}
     try:
         vc = await vocal.connect(self_deaf=True)
         joueurs = {m.id for m in membres}
-        await salon.send(f"{mentions} rejoignez {vocal.mention} (3 min max).")
+        deplaces = await deplacer(guild, membres, vocal)
+        origines.update(deplaces)
+        absents = [m.mention for m in membres if m.id not in deplaces]
+        if absents:
+            await salon.send(f"{' '.join(absents)} rejoignez {vocal.mention} (3 min max).")
+        else:
+            await salon.send(f"🎧 Tout le monde a été déplacé dans {vocal.mention}.")
 
         # Attente des joueurs : on démarre sans les absents après 3 min
         for _ in range(180):
@@ -291,30 +364,27 @@ async def dictee_vocale(interaction: discord.Interaction, membres: list, minimum
                 return
             mentions = " ".join(m.mention for m in membres)
 
-        phrases = random.choice(DICTEES)
+        phrases = random.choice(DICTEES[niveau])
         with tempfile.TemporaryDirectory() as dossier:
             # Tout l'audio est généré avant, pour éviter les blancs
             fichiers = []
             for n, phrase in enumerate(phrases):
-                lecture1 = os.path.join(dossier, f"{n}a.mp3")
-                lecture2 = os.path.join(dossier, f"{n}b.mp3")
-                await asyncio.gather(synthese(phrase, lecture1),
-                                     synthese(avec_ponctuation(phrase), lecture2))
-                fichiers.append((phrase, lecture1, lecture2))
+                fichiers.append((phrase, await preparer(phrase, dossier, n)))
             texte = " ".join(phrases)
             presents = [m for m in MOTS_SPECIAUX if re.search(rf"\b{m}\b", texte)]
-            annonce = "📝 Préparez-vous, la dictée commence dans 10 secondes."
+            annonce = f"📝 Niveau **{NIVEAUX[niveau]}**. Préparez-vous, la dictée commence dans 10 secondes."
             if presents:
                 annonce += "\n✏️ Orthographe à respecter : " + ", ".join(f"**{m}**" for m in presents)
             await salon.send(annonce)
             await asyncio.sleep(10)
 
-            # 4. Chaque phrase est lue deux fois
-            for n, (phrase, lecture1, lecture2) in enumerate(fichiers, 1):
+            # 4. Plus la phrase est longue, plus elle est lue de fois (la dernière, plus lentement)
+            for n, (phrase, lectures) in enumerate(fichiers, 1):
                 await salon.send(f"🔊 Phrase {n}/{len(fichiers)}")
-                await jouer(vc, lecture1)
-                await asyncio.sleep(PAUSE_RELECTURE)
-                await jouer(vc, lecture2)
+                for i, chemin in enumerate(lectures):
+                    if i:
+                        await asyncio.sleep(PAUSE_RELECTURE)
+                    await jouer(vc, chemin)
                 await asyncio.sleep(len(mots(phrase)) * SECONDES_PAR_MOT)   # temps pour écrire
 
         # 5. Rendu des copies
@@ -360,6 +430,7 @@ async def dictee_vocale(interaction: discord.Interaction, membres: list, minimum
     finally:
         # 7. Nettoyage : après 30 s, ou tout de suite avec /dictée stop
         try:
+            await ramener(guild, origines, vocal)   # les joueurs retournent où ils étaient
             await asyncio.sleep(delai)
         finally:
             if vc:
