@@ -20,6 +20,7 @@ SECONDES_PAR_MOT = 1.0        # temps pour écrire, avant la phrase suivante
 VITESSE_DERNIERE = 0.5        # vitesse de la toute dernière lecture, encore plus lente
 # (nombre de mots maximum, nombre de lectures) : plus la phrase est longue, plus elle est répétée
 LECTURES = [(8, 1), (998, 2), (999, 3)]
+DELAI_REPETITION = 20       # secondes pour choisir la phrase à réécouter
 
 # Textes dans le dossier dictees/ : un fichier par niveau, une phrase par ligne,
 # une ligne vide entre deux dictées
@@ -108,6 +109,52 @@ async def preparer(phrase: str, dossier: str, n: int) -> list[str]:
     chemins = [os.path.join(dossier, f"{n}_{i}.mp3") for i in range(k)]
     await asyncio.gather(*(synthese(t, c, v) for (t, v), c in zip(versions, chemins)))
     return chemins
+
+
+class Repetition(discord.ui.View):
+    """Un seul clic en tout : la première phrase choisie est répétée, puis les boutons se bloquent."""
+    def __init__(self, joueurs: set, nb: int):
+        super().__init__(timeout=DELAI_REPETITION)
+        self.joueurs, self.choix = joueurs, None
+        for i in range(nb):
+            bouton = discord.ui.Button(label=f"Phrase {i + 1}", emoji="🔁",
+                                       style=discord.ButtonStyle.secondary)
+            bouton.callback = self.choisir(i)
+            self.add_item(bouton)
+
+    def choisir(self, i: int):
+        async def callback(interaction: discord.Interaction):
+            if interaction.user.id not in self.joueurs:
+                await interaction.response.send_message("Tu ne participes pas.", ephemeral=True)
+            elif self.choix is not None:
+                await interaction.response.send_message("Une phrase a déjà été choisie.", ephemeral=True)
+            else:
+                self.choix = i
+                for b in self.children:
+                    b.disabled = True
+                await interaction.response.edit_message(
+                    content=f"🔁 {interaction.user.mention} réécoute la phrase {i + 1}.", view=self)
+                self.stop()
+        return callback
+
+
+async def proposer_repetition(salon, vc, fichiers: list, joueurs: set):
+    vue = Repetition(joueurs, len(fichiers))
+    message = await salon.send(
+        f"🔁 Tu peux réécouter **une seule phrase, une seule fois** ({DELAI_REPETITION} s pour choisir).",
+        view=vue)
+    try:
+        await vue.wait()
+    finally:
+        vue.stop()
+        for b in vue.children:
+            b.disabled = True
+        if vue.choix is None:
+            await message.edit(content="⏩ Aucune phrase répétée.", view=vue)
+    if vue.choix is not None:
+        phrase, lectures = fichiers[vue.choix]
+        await jouer(vc, lectures[-1])   # la lecture la plus lente
+        await asyncio.sleep(len(mots(phrase)) * SECONDES_PAR_MOT)
 
 
 async def jouer(vc: discord.VoiceClient, chemin: str):
@@ -386,6 +433,9 @@ async def dictee_vocale(interaction: discord.Interaction, membres: list, minimum
                         await asyncio.sleep(PAUSE_RELECTURE)
                     await jouer(vc, chemin)
                 await asyncio.sleep(len(mots(phrase)) * SECONDES_PAR_MOT)   # temps pour écrire
+
+            # Une dernière écoute possible, avant l'envoi des copies
+            await proposer_repetition(salon, vc, fichiers, joueurs)
 
         # 5. Rendu des copies
         rendu = Rendu(joueurs)
